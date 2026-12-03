@@ -2578,7 +2578,12 @@ fn parse_hysteria2(
         },
     };
     let quic_connections = quic_connections.or(legacy_connections);
-    meow_proxy::Hy2Adapter::new(
+    let shared_udp = match config.get("udp-association").and_then(|v| v.as_str()) {
+        Some("source") => true,
+        None | Some("destination") => false,
+        Some(_) => return Err(format!("hysteria2[{name}]: invalid udp-association")),
+    };
+    let adapter = meow_proxy::Hy2Adapter::new(
         Hy2Options {
             name: name.to_string(),
             server: server.to_string(),
@@ -2600,7 +2605,12 @@ fn parse_hysteria2(
             quic_connections,
         },
         Some(Arc::clone(dialer)),
-    )
+    )?;
+    Ok(if shared_udp {
+        adapter.with_shared_udp()
+    } else {
+        adapter
+    })
 }
 
 /// `quic-connections` — the K-way QUIC connection-pool width: `K`

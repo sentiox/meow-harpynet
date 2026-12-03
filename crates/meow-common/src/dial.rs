@@ -17,6 +17,7 @@
 //! [`ProxyAdapter::dial_tcp`]: crate::adapter::ProxyAdapter::dial_tcp
 //! [`dial_udp`]: crate::adapter::ProxyAdapter::dial_udp
 
+use std::cell::Cell;
 use std::future::Future;
 use std::io;
 use std::time::Duration;
@@ -33,7 +34,12 @@ use crate::error::{MeowError, Result};
 pub const DIAL_TIMEOUT: Duration = Duration::from_secs(5);
 
 tokio::task_local! {
-    static DIAL_DEADLINE: Instant;
+    static DIAL_CONTEXT: (Instant, Cell<&'static str>);
+}
+
+/// Record the last stage entered inside this dial's timeout scope.
+pub fn set_dial_stage(stage: &'static str) {
+    let _ = DIAL_CONTEXT.try_with(|(_, current)| current.set(stage));
 }
 
 /// Live `tcp-concurrent` policy (mihomo compat, issue #974 batch): `true`
@@ -74,7 +80,7 @@ pub fn tcp_concurrent_serial() -> &'static tokio::sync::Mutex<()> {
 /// guards can distinguish deadline expiry from an early caller cancellation.
 /// The scope follows the dial future; newly spawned tasks do not inherit it.
 pub fn dial_deadline() -> Option<Instant> {
-    DIAL_DEADLINE.try_with(|deadline| *deadline).ok()
+    DIAL_CONTEXT.try_with(|(deadline, _)| *deadline).ok()
 }
 
 /// Run a `dial_tcp`/`dial_udp` future under [`DIAL_TIMEOUT`].
@@ -90,26 +96,49 @@ pub async fn with_dial_timeout<F, T>(via: &str, fut: F) -> Result<T>
 where
     F: Future<Output = Result<T>>,
 {
-    let deadline = dial_deadline().unwrap_or_else(|| Instant::now() + DIAL_TIMEOUT);
-    DIAL_DEADLINE
-        .scope(deadline, async {
-            match tokio::time::timeout_at(deadline, fut).await {
-                Ok(result) => result,
-                Err(_) => Err(MeowError::Io(io::Error::new(
+    let inherited = dial_deadline();
+    let deadline = inherited.unwrap_or_else(|| Instant::now() + DIAL_TIMEOUT);
+    let run = async {
+        match tokio::time::timeout_at(deadline, fut).await {
+            Ok(result) => result,
+            Err(_) => {
+                let stage = DIAL_CONTEXT.with(|(_, stage)| stage.get());
+                Err(MeowError::Io(io::Error::new(
                     io::ErrorKind::TimedOut,
                     format!(
-                        "dial via {via} exceeded the {}s deadline",
+                        "dial via {via} exceeded the {}s deadline (stage: {stage})",
                         DIAL_TIMEOUT.as_secs()
                     ),
-                ))),
+                )))
             }
-        })
-        .await
+        }
+    };
+    if inherited.is_some() {
+        run.await
+    } else {
+        DIAL_CONTEXT
+            .scope((deadline, Cell::new("outbound adapter")), run)
+            .await
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test(start_paused = true)]
+    async fn timeout_reports_stage_from_nested_dial() {
+        let err = with_dial_timeout("group", async {
+            with_dial_timeout::<_, ()>("member", async {
+                set_dial_stage("proxy server DNS");
+                std::future::pending().await
+            })
+            .await
+        })
+        .await
+        .unwrap_err();
+        assert!(err.to_string().contains("stage: proxy server DNS"));
+    }
     use std::future::pending;
 
     #[tokio::test]

@@ -255,21 +255,20 @@ pub(crate) enum DriverSocket {
 }
 
 impl DriverSocket {
-    /// Await one datagram. `Raw` reports the real source; `Io` reports the
-    /// association's bound peer — its reads are connected-mode and carry
-    /// no source address.
-    async fn recv_from(&mut self, buf: &mut [u8]) -> std::io::Result<(usize, SocketAddr)> {
+    /// Wait for input. A raw socket must leave the datagrams queued for
+    /// recvmsg, which supplies the segment size for a UDP GRO run.
+    async fn wait_input(&mut self, buf: &mut [u8]) -> std::io::Result<Option<(usize, SocketAddr)>> {
         match self {
-            Self::Raw(socket) => socket.recv_from(buf).await,
+            Self::Raw(socket) => socket.readable().await.map(|()| None),
             Self::Io { io, peer } => {
                 let mut rb = ReadBuf::new(buf);
                 std::future::poll_fn(|cx| io.poll_recv(cx, &mut rb)).await?;
-                Ok((rb.filled().len(), *peer))
+                Ok(Some((rb.filled().len(), *peer)))
             }
         }
     }
 
-    /// Non-blocking companion to [`Self::recv_from`], for the drain pass
+    /// Non-blocking companion to [`Self::wait_input`], for the drain pass
     /// after the select arm's awaited read. `Ok(None)` ends the batch.
     fn try_recv_from(&mut self, buf: &mut [u8]) -> std::io::Result<Option<(usize, SocketAddr)>> {
         match self {
@@ -517,10 +516,12 @@ async fn run(
         let mut woke_on_cmd = false;
         let mut woke_on_notify = false;
         tokio::select! {
-            r = st.socket.recv_from(&mut buf) => {
+            r = st.socket.wait_input(&mut buf) => {
                 match r {
-                    Ok((n, from)) => {
-                        received = accept(&mut st, &mut conn, &mut buf[..n], from);
+                    Ok(first) => {
+                        if let Some((n, from)) = first {
+                            received = accept(&mut st, &mut conn, &mut buf[..n], from);
+                        }
                         match recv_batch(&mut st, &mut conn, &mut buf) {
                             Ok(more) => received += more,
                             Err(e) => {

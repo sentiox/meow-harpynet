@@ -15,6 +15,70 @@ const TEST_TIMEOUT: Duration = Duration::from_secs(5);
 const PEER_SEND_CAP: usize = crate::hysteria2::tls::MAX_SEND_UDP_PAYLOAD + 48;
 
 #[tokio::test]
+async fn shared_udp_opens_one_hy2_session_and_keeps_reply_sources() {
+    use crate::hysteria2_adapter::Hy2PacketConn;
+    use meow_common::{Metadata, ProxyPacketConn};
+
+    timeout(TEST_TIMEOUT, async {
+        let peer = peer(true, Some(0), 16).await;
+        let client = peer.client(true);
+        let pool = crate::shared_udp::Pool::default();
+        let opens = AtomicUsize::new(0);
+        let open = || async {
+            opens.fetch_add(1, Ordering::Relaxed);
+            let session = client.udp().await.unwrap();
+            Ok(Arc::new(Hy2PacketConn::new(session, None)) as Arc<dyn ProxyPacketConn>)
+        };
+        let route = |target: SocketAddr| {
+            let metadata = Metadata {
+                src_ip: Some("192.0.2.1".parse().unwrap()),
+                src_port: 30001,
+                dst_ip: Some(target.ip()),
+                dst_port: target.port(),
+                ..Default::default()
+            };
+            metadata.flow_lookup.set_udp_session_generation(0);
+            metadata
+        };
+        let a = "192.0.2.10:3074".parse().unwrap();
+        let b = "192.0.2.11:3478".parse().unwrap();
+        let (ma, mb) = (route(a), route(b));
+        let (one, two) = tokio::join!(pool.dial(&ma, open()), pool.dial(&mb, open()));
+        let (one, two) = (one.unwrap(), two.unwrap());
+        assert_eq!(opens.load(Ordering::Relaxed), 1);
+        two.write_packet(b"two", &b).await.unwrap();
+        one.write_packet(b"one", &a).await.unwrap();
+        let mut buf = [0; 16];
+        assert_eq!(one.read_packet(&mut buf).await.unwrap(), (3, a));
+        assert_eq!(&buf[..3], b"one");
+        assert_eq!(two.read_packet(&mut buf).await.unwrap(), (3, b));
+        assert_eq!(&buf[..3], b"two");
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn raw_wakeup_leaves_datagram_for_segment_aware_read() {
+    let sender = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let receiver = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    sender
+        .send_to(b"datagram", receiver.local_addr().unwrap())
+        .await
+        .unwrap();
+    let mut socket = DriverSocket::Raw(receiver);
+    let mut buf = [0; 128];
+    assert!(timeout(TEST_TIMEOUT, socket.wait_input(&mut buf))
+        .await
+        .unwrap()
+        .unwrap()
+        .is_none());
+    let (n, from, _) = socket.try_recv_gro(&mut buf).unwrap().unwrap();
+    assert_eq!(&buf[..n], b"datagram");
+    assert_eq!(from, sender.local_addr().unwrap());
+}
+
+#[tokio::test]
 async fn raw_udp_round_trip_without_http3_datagrams() {
     let peer = peer(true, Some(0), 16).await;
     let client = peer.client(true);
@@ -1090,8 +1154,9 @@ async fn io_socket_reports_the_bound_peer() {
 
     // Inbound: every datagram reports the bound peer as `from`.
     sink.send_to(b"pong", conn_addr).await.unwrap();
-    let (n, from) = timeout(TEST_TIMEOUT, socket.recv_from(&mut buf))
+    let (n, from) = timeout(TEST_TIMEOUT, socket.wait_input(&mut buf))
         .await
+        .unwrap()
         .unwrap()
         .unwrap();
     assert_eq!(&buf[..n], b"pong");

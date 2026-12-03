@@ -1389,7 +1389,9 @@ async fn resolve_via_hook(
 /// IP literals short-circuit inside `resolve_addrs` — no resolver hook is
 /// consulted, but the protector still applies to the literal dial.
 pub async fn connect_tcp_host(host: &str, port: u16) -> io::Result<TcpStream> {
+    crate::dial::set_dial_stage("proxy server DNS");
     let addrs = resolve_addrs(host, port).await?;
+    crate::dial::set_dial_stage("proxy server TCP connect");
     let result = connect_tcp_candidates(addrs, connect_tcp).await;
     if result.is_err() {
         sys_cache_evict(host);

@@ -200,6 +200,7 @@ impl ProxyAdapter for SelectorGroup {
     }
 
     async fn dial_tcp(&self, metadata: &Metadata) -> Result<Box<dyn ProxyConn>> {
+        meow_common::dial::set_dial_stage("selector member lookup");
         let proxy = self
             .selected_proxy()
             .ok_or_else(|| MeowError::Proxy("no proxy selected".into()))?;

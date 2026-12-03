@@ -122,6 +122,13 @@ jobs:
         with:
           path: dist
           merge-multiple: true
+      - name: Verify release matrix
+        if: startsWith(github.ref, 'refs/tags/owrt-v')
+        run: |
+          cd dist
+          test "$(find . -maxdepth 1 -type f -name '*.apk' | wc -l)" -eq 33
+          test "$(find . -maxdepth 1 -type f -name '*.ipk' | wc -l)" -eq 33
+          test "$(find . -maxdepth 1 -type f -name 'meow-*' ! -name '*.apk' ! -name '*.ipk' | wc -l)" -eq 18
       - name: Checksums
         run: cd dist && sha256sum * > SHA256SUMS && cat SHA256SUMS
       - uses: actions/upload-artifact@v5

@@ -151,6 +151,7 @@ pub struct Hy2Adapter {
     support_udp: bool,
     health: ProxyHealth,
     client: Arc<crate::hysteria2::ReconnectableClient>,
+    shared_udp: Option<crate::shared_udp::Pool>,
 }
 
 impl Hy2Adapter {
@@ -189,7 +190,22 @@ impl Hy2Adapter {
             support_udp,
             health: ProxyHealth::new(),
             client: Arc::new(client),
+            shared_udp: None,
         })
+    }
+
+    pub fn with_shared_udp(mut self) -> Self {
+        self.shared_udp = Some(crate::shared_udp::Pool::default());
+        self
+    }
+
+    async fn open_udp(&self, write_target: Option<String>) -> Result<Hy2PacketConn> {
+        let session = self
+            .client
+            .udp()
+            .await
+            .map_err(|e| hy2_error("udp associate", e))?;
+        Ok(Hy2PacketConn::new(session, write_target))
     }
 }
 
@@ -316,7 +332,7 @@ struct UdpRx {
 }
 
 impl Hy2PacketConn {
-    fn new(session: crate::hysteria2::UdpSession, write_target: Option<String>) -> Self {
+    pub(crate) fn new(session: crate::hysteria2::UdpSession, write_target: Option<String>) -> Self {
         let write_target = write_target.map(smol_str::SmolStr::from);
         Self {
             sender: session.sender(),
@@ -469,12 +485,16 @@ impl ProxyAdapter for Hy2Adapter {
             }
             None => None,
         };
-        let session = self
-            .client
-            .udp()
-            .await
-            .map_err(|e| hy2_error("udp associate", e))?;
-        Ok(Box::new(Hy2PacketConn::new(session, write_target)))
+        if let Some(pool) = &self.shared_udp {
+            if write_target.is_none() && metadata.flow_lookup.udp_session_generation().is_some() {
+                return pool
+                    .dial(metadata, async {
+                        Ok(Arc::new(self.open_udp(None).await?) as Arc<dyn ProxyPacketConn>)
+                    })
+                    .await;
+            }
+        }
+        Ok(Box::new(self.open_udp(write_target).await?))
     }
 
     /// Issue #695: drop the cached QUIC connection (see

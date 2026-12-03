@@ -323,6 +323,7 @@ impl VlessAdapter {
         // their own.
         let shared = !internal && !self.dialer.is_proxy();
         if shared {
+            meow_common::dial::set_dial_stage("VLESS shared transport lookup");
             if let Some(stream) = self.transport.reuse().await {
                 phases.reused = true;
                 let t = Instant::now();
@@ -332,6 +333,7 @@ impl VlessAdapter {
             }
         }
         let t = Instant::now();
+        meow_common::dial::set_dial_stage("VLESS upstream dial");
         let stream = self
             .dialer
             .dial(&self.server, self.port, internal)
@@ -339,6 +341,7 @@ impl VlessAdapter {
             .map_err(MeowError::Io)?;
         phases.tcp_ms = t.elapsed().as_secs_f64() * 1000.0;
         let t = Instant::now();
+        meow_common::dial::set_dial_stage("VLESS transport / TLS / REALITY handshake");
         let stream = if shared {
             let stream = self.transport.connect_shared(stream).await?;
             self.encrypt(stream).await?
@@ -354,6 +357,7 @@ impl VlessAdapter {
         &self,
         stream: Box<dyn meow_transport::Stream>,
     ) -> Result<Box<dyn meow_transport::Stream>> {
+        meow_common::dial::set_dial_stage("VLESS encryption");
         #[cfg(feature = "vless-encryption")]
         if let Some(encryption) = &self.encryption {
             return encryption.handshake(stream).await;
@@ -508,6 +512,7 @@ impl ProxyAdapter for VlessAdapter {
         let t0 = Instant::now();
         let (stream, phases) = self.dial_stream(metadata.is_internal()).await?;
         let t1 = Instant::now();
+        meow_common::dial::set_dial_stage("VLESS request setup");
         let conn = self.handshake_tcp(stream, metadata).await?;
         // Establish breakdown: `tcp_ms` is the raw/front-hop dial
         // (`dialer-proxy` chains fold their front hop into it), `tls_ms`

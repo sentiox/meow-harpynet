@@ -26,6 +26,8 @@ pub mod http_adapter;
 pub mod mux;
 pub mod reject;
 pub mod rematch;
+#[cfg(feature = "hysteria2")]
+mod shared_udp;
 pub mod socks5_adapter;
 pub mod stream_conn;
 #[cfg(any(feature = "vmess", feature = "vless-encryption"))]
