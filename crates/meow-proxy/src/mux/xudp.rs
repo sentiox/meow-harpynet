@@ -36,7 +36,7 @@ impl Pool {
             .ok_or_else(|| MeowError::Proxy("XUDP requires a resolved destination".into()))?;
         let key = metadata
             .src_ip
-            .zip(metadata.udp_session_generation)
+            .zip(metadata.flow_lookup.udp_session_generation())
             .map(|(ip, generation)| (SocketAddr::new(ip, metadata.src_port), generation));
         let (slot, id) = match key {
             Some(key) => (self.slot(key), self.ids.hash_one(key).max(1)),

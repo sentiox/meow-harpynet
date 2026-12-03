@@ -80,15 +80,18 @@ proxies:
         let proxy = config.proxies.get("xudp").unwrap();
         let a: SocketAddr = "192.0.2.10:3074".parse().unwrap();
         let b: SocketAddr = "192.0.2.20:3478".parse().unwrap();
-        let route = |dst: SocketAddr, generation| Metadata {
-            network: Network::Udp,
-            conn_type: ConnType::TProxy,
-            src_ip: Some("192.0.2.5".parse().unwrap()),
-            src_port: 41234,
-            udp_session_generation: Some(generation),
-            dst_ip: Some(dst.ip()),
-            dst_port: dst.port(),
-            ..Default::default()
+        let route = |dst: SocketAddr, generation| {
+            let metadata = Metadata {
+                network: Network::Udp,
+                conn_type: ConnType::TProxy,
+                src_ip: Some("192.0.2.5".parse().unwrap()),
+                src_port: 41234,
+                dst_ip: Some(dst.ip()),
+                dst_port: dst.port(),
+                ..Default::default()
+            };
+            metadata.flow_lookup.set_udp_session_generation(generation);
+            metadata
         };
         let route_a = route(a, 0);
         let route_b = route(b, 0);

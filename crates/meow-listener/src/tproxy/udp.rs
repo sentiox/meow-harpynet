@@ -108,7 +108,6 @@ pub(super) mod flow {
             conn_type: ConnType::TProxy,
             src_ip: Some(client.ip()),
             src_port: client.port(),
-            udp_session_generation: Some(xudp_flush.generation()),
             dst_ip: Some(orig_dst.ip()),
             dst_port: orig_dst.port(),
             in_name: in_name.into(),
@@ -119,6 +118,9 @@ pub(super) mod flow {
         // the fake-IP guard and the route scan (upstream Additions order)
         // — shared, not cloned: the ctx Arc is dead after this point.
         metadata.special_route = route_override;
+        metadata
+            .flow_lookup
+            .set_udp_session_generation(xudp_flush.generation());
 
         if matches!(
             inner.pre_handle_metadata(&mut metadata),

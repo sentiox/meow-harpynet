@@ -226,13 +226,15 @@ impl ProcessLookupPolicy {
     }
 }
 
-/// One flow's memo of the owning-process lookup, `Arc`-shared by the
+/// One flow's runtime state, `Arc`-shared by the
 /// [`crate::Metadata`] and every clone the routing and tracking paths
 /// make of it: the socket-table scan runs at most once per flow and a
 /// miss is remembered too (upstream memoizes the `strict` callback's
 /// result the same way).
 #[derive(Debug, Default)]
 pub struct FlowLookup {
+    /// XUDP generation captured by TProxy before routing the flow.
+    udp_session_generation: OnceLock<u64>,
     /// `None` until a scan ran; `Some(None)` records the miss.
     process: OnceLock<Option<ProcessInfo>>,
     /// Held across a scan's run-and-record so a concurrent caller waits
@@ -242,6 +244,14 @@ pub struct FlowLookup {
 }
 
 impl FlowLookup {
+    pub fn set_udp_session_generation(&self, generation: u64) {
+        self.udp_session_generation.get_or_init(|| generation);
+    }
+
+    pub fn udp_session_generation(&self) -> Option<u64> {
+        self.udp_session_generation.get().copied()
+    }
+
     /// The flow's recorded lookup outcome — `None` while no scan ran,
     /// `Some(None)` after one found no owner.
     pub fn process_outcome(&self) -> Option<&Option<ProcessInfo>> {

@@ -25,9 +25,6 @@ pub struct Metadata {
     pub dst_ip: Option<IpAddr>,
     #[serde(rename = "sourcePort")]
     pub src_port: u16,
-    /// Listener UDP flush generation. TProxy uses it to scope shared XUDP carriers.
-    #[serde(skip)]
-    pub udp_session_generation: Option<u64>,
     #[serde(rename = "destinationPort")]
     pub dst_port: u16,
     pub host: SmolStr,
@@ -310,7 +307,6 @@ impl Default for Metadata {
             src_ip: None,
             dst_ip: None,
             src_port: 0,
-            udp_session_generation: None,
             dst_port: 0,
             host: SmolStr::default(),
             dns_mode: DnsMode::Normal,
@@ -469,7 +465,6 @@ impl Metadata {
             src_ip: self.src_ip,
             dst_ip: self.dst_ip,
             src_port: self.src_port,
-            udp_session_generation: None,
             dst_port: self.dst_port,
             host: self.host.clone(),
             dns_mode: self.dns_mode,

@@ -45,15 +45,18 @@ proxies:
     tokio::time::timeout(Duration::from_secs(20), async {
         let a = UdpSocket::bind("127.0.0.1:0").await.unwrap();
         let b = UdpSocket::bind("127.0.0.1:0").await.unwrap();
-        let route = |dst: SocketAddr| Metadata {
-            network: Network::Udp,
-            conn_type: ConnType::TProxy,
-            src_ip: Some("192.0.2.5".parse().unwrap()),
-            src_port: 41234,
-            udp_session_generation: Some(0),
-            dst_ip: Some(dst.ip()),
-            dst_port: dst.port(),
-            ..Default::default()
+        let route = |dst: SocketAddr| {
+            let metadata = Metadata {
+                network: Network::Udp,
+                conn_type: ConnType::TProxy,
+                src_ip: Some("192.0.2.5".parse().unwrap()),
+                src_port: 41234,
+                dst_ip: Some(dst.ip()),
+                dst_port: dst.port(),
+                ..Default::default()
+            };
+            metadata.flow_lookup.set_udp_session_generation(0);
+            metadata
         };
         let dest_a = a.local_addr().unwrap();
         let dest_b = b.local_addr().unwrap();
