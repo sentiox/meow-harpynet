@@ -6,7 +6,7 @@ name: tests
 
 on:
   push:
-    branches: [main]
+    branches: [main, codex/vless-xudp]
     paths-ignore: ["**.md", "docs/**", "website/**", "openwrt-fork/research/**", "openwrt-fork/release-notes/**"]
   pull_request:
   workflow_dispatch:
@@ -27,7 +27,12 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 60
     steps:
-      - uses: actions/checkout@v5
+      - name: Checkout SHA-256 repository
+        run: |
+          git init --object-format=sha256 .
+          git remote add origin "${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}.git"
+          git fetch --depth=1 origin "$GITHUB_SHA"
+          git checkout --detach FETCH_HEAD
 
       # rust-toolchain.toml pins the version and adds rustfmt + clippy.
       - name: Rust
