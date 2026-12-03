@@ -3837,7 +3837,10 @@ fn parse_vless(
         }
     }
 
-    #[cfg_attr(not(feature = "vless-encryption"), allow(unused_mut))]
+    #[cfg_attr(
+        not(any(feature = "vless-encryption", feature = "mux")),
+        allow(unused_mut)
+    )]
     let mut adapter = VlessAdapter::new(
         name,
         server,
@@ -3850,6 +3853,13 @@ fn parse_vless(
     );
     #[cfg(feature = "vless-encryption")]
     adapter.set_encryption(vless_encryption);
+
+    if config.get("packet-encoding").and_then(|v| v.as_str()) == Some("xudp") {
+        #[cfg(feature = "mux")]
+        adapter.enable_xudp();
+        #[cfg(not(feature = "mux"))]
+        return Err("vless: packet-encoding xudp requires the mux feature".into());
+    }
 
     #[cfg(feature = "mux")]
     if let Some(mux_options) = parse_mux_options(name, config)? {

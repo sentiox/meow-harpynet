@@ -84,6 +84,8 @@ pub struct VlessAdapter {
     /// sing-mux compatible connection multiplexing (optional).
     #[cfg(feature = "mux")]
     mux: Option<Arc<MuxClient>>,
+    #[cfg(feature = "mux")]
+    xudp: Option<crate::mux::xudp::Pool>,
     /// Warn-once latch: a vision node falling back to a bare `Cmd::Udp`
     /// request (a domain UDP target Mux.Cool cannot express, or
     /// `only-tcp`) is rejected by strict servers as a flow mismatch —
@@ -129,6 +131,8 @@ impl VlessAdapter {
             dialer,
             #[cfg(feature = "mux")]
             mux: None,
+            #[cfg(feature = "mux")]
+            xudp: None,
             #[cfg(all(feature = "mux", feature = "vless-vision"))]
             vision_udp_bare_warned: AtomicBool::new(false),
             #[cfg(feature = "vless-encryption")]
@@ -149,6 +153,11 @@ impl VlessAdapter {
     pub fn with_mux(mut self, options: MuxOptions) -> Self {
         self.mux = Some(MuxClient::new(self.mux_dial_fn(options.protocol), options));
         self
+    }
+
+    #[cfg(feature = "mux")]
+    pub fn enable_xudp(&mut self) {
+        self.xudp = Some(crate::mux::xudp::Pool::default());
     }
 
     /// The session dial shared by the configured mux pool and by the
@@ -441,6 +450,10 @@ impl ProxyAdapter for VlessAdapter {
     }
 
     fn support_udp(&self) -> bool {
+        #[cfg(feature = "mux")]
+        if self.xudp.is_some() {
+            return self.udp;
+        }
         // With the `mux` + `vless-vision` pair compiled in, a vision
         // node's UDP rides a per-association Mux.Cool session — `self.udp`
         // covers it.  Without them there is no wire shape a strict server
@@ -548,6 +561,16 @@ impl ProxyAdapter for VlessAdapter {
     }
 
     async fn dial_udp(&self, metadata: &Metadata) -> Result<Box<dyn ProxyPacketConn>> {
+        #[cfg(feature = "mux")]
+        if let Some(xudp) = &self.xudp {
+            if !self.udp {
+                return Err(MeowError::NotSupported("VLESS UDP is disabled".into()));
+            }
+            return xudp
+                .dial(metadata, self.mux_dial_fn(Protocol::MuxCool))
+                .await;
+        }
+
         #[cfg(feature = "mux")]
         if let Some(mux) = &self.mux {
             if mux.supports_udp() {

@@ -865,6 +865,7 @@ async fn update_proxy(
     };
     match selection.set(&body.name).await {
         Ok(()) => {
+            state.tunnel.invalidate_xudp();
             info!("Proxy group '{}' switched to '{}'", group_name, body.name);
             StatusCode::NO_CONTENT.into_response()
         }
@@ -891,6 +892,7 @@ async fn unfix_proxy(
         return msg_err(StatusCode::BAD_REQUEST, "Body invalid");
     }
     selection.force_set(None);
+    state.tunnel.invalidate_xudp();
     StatusCode::NO_CONTENT.into_response()
 }
 
@@ -3773,6 +3775,7 @@ async fn select_proxy_in_group(
     };
     match selection.set(&body.name).await {
         Ok(()) => {
+            state.tunnel.invalidate_xudp();
             info!("Proxy group '{}' switched to '{}'", group_name, body.name);
             StatusCode::NO_CONTENT
         }

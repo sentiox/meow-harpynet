@@ -96,6 +96,9 @@ pub(super) mod flow {
             in_port,
             route_override,
         } = ctx;
+        let inner = tunnel.inner();
+        let mut flush = inner.udp_flush_watch();
+        let mut xudp_flush = inner.xudp_flush_watch();
         // The flow key and metadata dst are the ORIGINAL destination — which
         // may be a fake-IP — never the post-resolution address: two fake-IPs
         // that resolve to the same real service must keep separate reply
@@ -105,6 +108,7 @@ pub(super) mod flow {
             conn_type: ConnType::TProxy,
             src_ip: Some(client.ip()),
             src_port: client.port(),
+            udp_session_generation: Some(xudp_flush.generation()),
             dst_ip: Some(orig_dst.ip()),
             dst_port: orig_dst.port(),
             in_name: in_name.into(),
@@ -116,7 +120,6 @@ pub(super) mod flow {
         // — shared, not cloned: the ctx Arc is dead after this point.
         metadata.special_route = route_override;
 
-        let inner = tunnel.inner();
         if matches!(
             inner.pre_handle_metadata(&mut metadata),
             meow_tunnel::PreHandleVerdict::Drop
@@ -179,24 +182,25 @@ pub(super) mod flow {
 
         // Taken before the dial so a flush landing mid-dial still ends the
         // flow (issue #695): its socket may predate the new outbound binding.
-        let mut flush = inner.udp_flush_watch();
-        let conn: Arc<dyn meow_common::ProxyPacketConn> = Arc::from(
-            inner
-                .dial_udp(proxy.as_ref(), &metadata)
-                .await
-                .map_err(|e| format!("dial_udp via {}: {e}", proxy.name()))?,
-        );
+        let conn: Arc<dyn meow_common::ProxyPacketConn> = Arc::from(tokio::select! {
+            biased;
+            () = flush.flushed() => return Ok(()),
+            result = inner.dial_udp(proxy.as_ref(), &metadata) => {
+                result.map_err(|e| format!("dial_udp via {}: {e}", proxy.name()))?
+            }
+        });
         // `_route` exists to pin the route-table generation across the
         // dial only — a long-lived flow must not keep its dial-time
         // generation alive across config reloads (same contract as the
         // TCP path).
         drop(_route);
+        let use_reply_source = conn.preserves_udp_reply_source();
 
         // Dedicated reader task holding one persistent buffer — reads are
         // never cancelled, so a stream-framed conn (e.g. Trojan UoT) cannot
         // lose a partially consumed frame to a dropped mid-flight read
         // (issue #514 pattern, same as the TUN path).
-        let (up_tx, mut up_rx) = mpsc::channel::<Vec<u8>>(FLOW_QUEUE);
+        let (up_tx, mut up_rx) = mpsc::channel(FLOW_QUEUE);
         let mut reply_task = tokio::spawn({
             let conn = Arc::clone(&conn);
             async move {
@@ -204,8 +208,13 @@ pub(super) mod flow {
                 loop {
                     // Owned straight from the conn (no copy for hysteria2).
                     match conn.read_packet_owned(&mut rbuf).await {
-                        Ok((data, _from)) => {
-                            if up_tx.send(data).await.is_err() {
+                        Ok((data, from)) => {
+                            let reply_src = if use_reply_source && from != dst_addr {
+                                from
+                            } else {
+                                orig_dst
+                            };
+                            if up_tx.send((data, reply_src)).await.is_err() {
                                 return Ok(()); // flow gone
                             }
                         }
@@ -223,6 +232,7 @@ pub(super) mod flow {
                 // Outbound sessions flushed (issue #695): end the flow; the
                 // client's next datagram opens a fresh one with a fresh dial.
                 () = flush.flushed() => break Ok(()),
+                () = xudp_flush.flushed(), if use_reply_source => break Ok(()),
                 queued = rx.recv() => match queued {
                     Some(data) => {
                         queued_bytes.fetch_sub(data.len(), Ordering::Relaxed);
@@ -233,6 +243,7 @@ pub(super) mod flow {
                         let write_result = tokio::select! {
                             () = &mut idle => break Ok(()), // idle-timeout during write
                             () = flush.flushed() => break Ok(()), // flush during write
+                            () = xudp_flush.flushed(), if use_reply_source => break Ok(()),
                             done = &mut reply_task => break Err(match done {
                                 Ok(Err(e)) => e,
                                 Ok(Ok(())) => "downstream reader exited".into(),
@@ -259,11 +270,11 @@ pub(super) mod flow {
                     None => break Ok(()),
                 },
                 received = up_rx.recv() => match received {
-                    Some(data) => {
+                    Some((data, reply_src)) => {
                         // UDP drop semantics on backpressure: a full reply
                         // queue drops the datagram rather than stalling the
                         // flow (and its idle timer) on a slow dispatcher.
-                        match reply_tx.try_send((data, orig_dst, client)) {
+                        match reply_tx.try_send((data, reply_src, client)) {
                             Ok(()) => idle.as_mut().reset(next_deadline(udp_timeout)),
                             Err(mpsc::error::TrySendError::Full(_)) => {
                                 debug!("tproxy UDP reply queue full: dropping reply to {client}");
@@ -1261,6 +1272,7 @@ mod tests {
     pub(super) struct ConnGates {
         write: Option<Arc<Notify>>,
         fail_read: Option<Arc<Notify>>,
+        reply_source: Option<SocketAddr>,
     }
 
     struct RecordingConn {
@@ -1273,6 +1285,10 @@ mod tests {
 
     #[async_trait]
     impl ProxyPacketConn for RecordingConn {
+        fn preserves_udp_reply_source(&self) -> bool {
+            self.gates.reply_source.is_some()
+        }
+
         async fn read_packet(&self, buf: &mut [u8]) -> MeowResult<(usize, SocketAddr)> {
             let recv = async {
                 let mut rx = self.replies.lock().await;
@@ -1280,7 +1296,12 @@ mod tests {
                     Some(data) => {
                         let n = data.len().min(buf.len());
                         buf[..n].copy_from_slice(&data[..n]);
-                        Ok((n, "0.0.0.0:0".parse().unwrap()))
+                        Ok((
+                            n,
+                            self.gates
+                                .reply_source
+                                .unwrap_or_else(|| "0.0.0.0:0".parse().unwrap()),
+                        ))
                     }
                     // The test stopped scripting replies — park until the
                     // flow aborts this reader, never spin into an error storm.
@@ -1535,6 +1556,15 @@ mod tests {
     /// the exact address it sent to.
     #[tokio::test]
     async fn flow_fake_ip_dst_rewrites_and_keeps_reply_identity() {
+        check_fake_ip_reply(false).await;
+    }
+
+    #[tokio::test]
+    async fn xudp_fake_ip_reply_and_selection_flush() {
+        check_fake_ip_reply(true).await;
+    }
+
+    async fn check_fake_ip_reply(xudp: bool) {
         // Deterministic resolution: the hosts trie answers "example.com"
         // with a real IP instead of exercising the upstream DNS path.
         let real_ip: std::net::IpAddr = "203.0.113.7".parse().unwrap();
@@ -1553,7 +1583,13 @@ mod tests {
         resolver.set_fakeip_v4(pool);
         let tunnel = Tunnel::new(Arc::new(resolver));
 
-        let proxy = RecordingProxy::new(false);
+        let proxy = RecordingProxy::new_gated(
+            false,
+            ConnGates {
+                reply_source: xudp.then_some(SocketAddr::new(real_ip, 443)),
+                ..Default::default()
+            },
+        );
         tunnel.set_mode(TunnelMode::Global);
         let mut proxies: HashMap<SmolStr, Arc<dyn Proxy>> = HashMap::new();
         proxies.insert("GLOBAL".into(), Arc::clone(&proxy) as Arc<dyn Proxy>);
@@ -1568,7 +1604,7 @@ mod tests {
         let (reply_tx, mut reply_rx) = mpsc::channel::<flow::ReplyMsg>(8);
         let queued = Arc::new(AtomicUsize::new(0));
         let task = tokio::spawn(flow::relay_udp_flow(
-            tunnel,
+            tunnel.clone(),
             flow_rx,
             Arc::clone(&queued),
             reply_tx,
@@ -1621,7 +1657,11 @@ mod tests {
         assert_eq!(src, fake_dst);
         assert_eq!(dst, CLIENT);
 
-        drop(flow_tx);
+        if xudp {
+            tunnel.invalidate_xudp();
+        } else {
+            drop(flow_tx);
+        }
         tokio::time::timeout(Duration::from_secs(2), task)
             .await
             .expect("flow did not exit")
@@ -1823,6 +1863,7 @@ mod tests {
             ConnGates {
                 write: Some(Arc::clone(&gate)),
                 fail_read: Some(Arc::clone(&fail_read)),
+                ..Default::default()
             },
         );
         let tunnel = mk_tunnel(Some(Arc::clone(&proxy)));

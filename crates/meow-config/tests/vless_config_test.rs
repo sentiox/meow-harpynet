@@ -31,6 +31,121 @@ use std::sync::{Arc, Mutex};
 
 use meow_config::load_config_from_str;
 
+#[cfg(feature = "mux")]
+#[tokio::test]
+async fn vless_xudp_reuses_carrier_and_demultiplexes_replies() {
+    use meow_common::{ConnType, Metadata, Network};
+    use std::{net::SocketAddr, time::Duration};
+    use tokio::{
+        io::{AsyncReadExt, AsyncWriteExt},
+        net::{TcpListener, TcpStream},
+    };
+
+    async fn frame(stream: &mut TcpStream) -> (Vec<u8>, Vec<u8>) {
+        let meta_len = stream.read_u16().await.unwrap();
+        let mut meta = vec![0; usize::from(meta_len)];
+        stream.read_exact(&mut meta).await.unwrap();
+        let len = stream.read_u16().await.unwrap();
+        let mut payload = vec![0; usize::from(len)];
+        stream.read_exact(&mut payload).await.unwrap();
+        (meta, payload)
+    }
+
+    async fn accept(listener: &TcpListener) -> TcpStream {
+        let (mut stream, _) = listener.accept().await.unwrap();
+        let mut header = [0; 19];
+        stream.read_exact(&mut header).await.unwrap();
+        assert_eq!(&header[17..], &[0, 3]);
+        stream.write_all(&[0, 0]).await.unwrap();
+        stream
+    }
+
+    tokio::time::timeout(Duration::from_secs(10), async {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let config = load_config_from_str(&format!(
+            r#"
+proxies:
+  - name: xudp
+    type: vless
+    server: 127.0.0.1
+    port: {port}
+    uuid: b831381d-6324-4d53-ad4f-8cda48b30811
+    udp: true
+    packet-encoding: xudp
+"#
+        ))
+        .await
+        .unwrap();
+        let proxy = config.proxies.get("xudp").unwrap();
+        let a: SocketAddr = "192.0.2.10:3074".parse().unwrap();
+        let b: SocketAddr = "192.0.2.20:3478".parse().unwrap();
+        let route = |dst: SocketAddr, generation| Metadata {
+            network: Network::Udp,
+            conn_type: ConnType::TProxy,
+            src_ip: Some("192.0.2.5".parse().unwrap()),
+            src_port: 41234,
+            udp_session_generation: Some(generation),
+            dst_ip: Some(dst.ip()),
+            dst_port: dst.port(),
+            ..Default::default()
+        };
+        let route_a = route(a, 0);
+        let route_b = route(b, 0);
+        let (to_a, to_b) = tokio::join!(proxy.dial_udp(&route_a), proxy.dial_udp(&route_b));
+        let to_a = to_a.unwrap();
+        let to_b = to_b.unwrap();
+        to_a.write_packet(b"first", &a).await.unwrap();
+        to_b.write_packet(b"second", &b).await.unwrap();
+
+        let mut stream = accept(&listener).await;
+        let (new, first) = frame(&mut stream).await;
+        let mut expected = vec![0, 0, 1, 1, 2];
+        expected.extend(a.port().to_be_bytes());
+        expected.extend([1, 192, 0, 2, 10]);
+        assert_eq!(new.len(), expected.len() + 8);
+        assert_eq!(&new[..expected.len()], expected);
+        let id = &new[expected.len()..];
+        assert_ne!(id, &[0; 8]);
+        assert_eq!(first, b"first");
+
+        let (keep, second) = frame(&mut stream).await;
+        let mut expected_keep = vec![0, 0, 2, 1, 2];
+        expected_keep.extend(b.port().to_be_bytes());
+        expected_keep.extend([1, 192, 0, 2, 20]);
+        assert_eq!(keep, expected_keep);
+        assert_eq!(second, b"second");
+
+        // Return replies out of order on the same carrier.
+        let mut keep_a = new[..expected.len()].to_vec();
+        keep_a[2] = 2;
+        for (meta, payload) in [(&keep, &second), (&keep_a, &first)] {
+            stream.write_u16(meta.len() as u16).await.unwrap();
+            stream.write_all(meta).await.unwrap();
+            stream.write_u16(payload.len() as u16).await.unwrap();
+            stream.write_all(payload).await.unwrap();
+        }
+        let mut buf = [0; 32];
+        assert_eq!(to_a.read_packet(&mut buf).await.unwrap(), (5, a));
+        assert_eq!(&buf[..5], b"first");
+        assert_eq!(to_b.read_packet(&mut buf).await.unwrap(), (6, b));
+        assert_eq!(&buf[..6], b"second");
+
+        // A flush must use a fresh carrier even while the old flows unwind.
+        let fresh = proxy.dial_udp(&route(a, 1)).await.unwrap();
+        fresh.write_packet(b"fresh", &a).await.unwrap();
+        let mut new_stream = accept(&listener).await;
+        let (new, payload) = frame(&mut new_stream).await;
+        assert_eq!(&new[..expected.len()], expected);
+        assert_ne!(&new[expected.len()..], id);
+        assert_eq!(payload, b"fresh");
+        drop((to_a, to_b));
+        assert_eq!(stream.read(&mut buf).await.unwrap(), 0);
+    })
+    .await
+    .expect("XUDP relay timed out");
+}
+
 /// Whether `name` parsed into a real node. meow-openwrt binds a named node
 /// that fails to parse to a dead placeholder (no address) rather than
 /// dropping it, so presence alone no longer means "accepted".

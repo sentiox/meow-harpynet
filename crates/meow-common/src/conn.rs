@@ -96,6 +96,11 @@ impl<T: ProxyConn + ?Sized> ProxyConn for Box<T> {
 
 #[async_trait::async_trait]
 pub trait ProxyPacketConn: Send + Sync {
+    /// Whether a relay should use the source reported by each UDP reply.
+    fn preserves_udp_reply_source(&self) -> bool {
+        false
+    }
+
     /// Per-packet conns return the real wire source; bound conns may
     /// report the bound remote or an unspecified address when the
     /// underlying transport carries no source information. Consumers

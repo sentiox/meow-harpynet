@@ -94,6 +94,10 @@ struct CountedPacketConn {
 
 #[async_trait::async_trait]
 impl ProxyPacketConn for CountedPacketConn {
+    fn preserves_udp_reply_source(&self) -> bool {
+        self.conn.preserves_udp_reply_source()
+    }
+
     async fn read_packet(&self, buf: &mut [u8]) -> meow_common::Result<(usize, SocketAddr)> {
         let (n, from) = self.conn.read_packet(buf).await?;
         self.stats.record_download(&self.counters, n as Int);
@@ -240,6 +244,10 @@ fn udp_counted(kind: AdapterType) -> bool {
 pub struct UdpFlushWatch(tokio::sync::watch::Receiver<u64>);
 
 impl UdpFlushWatch {
+    pub fn generation(&self) -> u64 {
+        *self.0.borrow()
+    }
+
     pub(crate) fn new(receiver: tokio::sync::watch::Receiver<u64>) -> Self {
         Self(receiver)
     }

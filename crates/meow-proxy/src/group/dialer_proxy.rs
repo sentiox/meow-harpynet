@@ -107,6 +107,10 @@ struct ArcPacketConn(Arc<dyn ProxyPacketConn>);
 
 #[async_trait]
 impl ProxyPacketConn for ArcPacketConn {
+    fn preserves_udp_reply_source(&self) -> bool {
+        self.0.preserves_udp_reply_source()
+    }
+
     async fn read_packet(&self, buf: &mut [u8]) -> Result<(usize, SocketAddr)> {
         self.0.read_packet(buf).await
     }

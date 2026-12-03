@@ -155,7 +155,11 @@ pub(crate) fn encode_xudp_first_frame(
     frame.put_u8(STATUS_NEW);
     frame.put_u8(OPTION_DATA);
     frame.put_u8(NETWORK_UDP);
-    put_address(&mut frame, &destination.ip().to_string(), destination.port())?;
+    put_address(
+        &mut frame,
+        &destination.ip().to_string(),
+        destination.port(),
+    )?;
     frame.extend_from_slice(&global_id);
     let meta_len = frame.len() - 2;
     frame[..2].copy_from_slice(&(meta_len as u16).to_be_bytes());
@@ -446,6 +450,10 @@ impl MuxCoolSession {
     /// CommandMux.  The VLESS response header is consumed lazily by the
     /// driver's first read (VlessConn semantics).
     pub(crate) async fn client(conn: Box<dyn ProxyConn>) -> io::Result<Arc<Self>> {
+        Ok(Self::start(conn, true))
+    }
+
+    fn start(conn: Box<dyn ProxyConn>, keepalive: bool) -> Arc<Self> {
         let (driver_tx, out_rx) = mpsc::channel(OUTBOUND_QUEUE);
         let streams = Arc::new(Mutex::new(HashMap::new()));
         let closed = Arc::new(AtomicBool::new(false));
@@ -468,11 +476,10 @@ impl MuxCoolSession {
             Arc::clone(&done),
             Arc::clone(&space),
         ));
-        tokio::spawn(keepalive_loop(
-            Arc::downgrade(&session),
-            Arc::clone(&closed),
-        ));
-        Ok(session)
+        if keepalive {
+            tokio::spawn(keepalive_loop(Arc::downgrade(&session), closed));
+        }
+        session
     }
 
     /// True once the session is unusable (driver died).
@@ -1333,6 +1340,82 @@ impl Drop for PacketConn {
         // The stream count belongs to the pool; the EndGuard and SpaceWake
         // act through their own Drops.
         self.pool_session.streams.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
+#[cfg(feature = "vless")]
+pub(crate) struct XudpCarrier {
+    session: Arc<MuxCoolSession>,
+    first: Mutex<Option<[u8; 8]>>,
+}
+
+#[cfg(feature = "vless")]
+impl XudpCarrier {
+    pub(crate) async fn open(
+        conn: Box<dyn ProxyConn>,
+        id: [u8; 8],
+    ) -> io::Result<(
+        Self,
+        impl futures::Stream<Item = (Bytes, SocketAddr)> + use<>,
+    )> {
+        // A dedicated XUDP carrier starts with New+Data. It has no need
+        // for the periodic keepalive of a pooled, potentially idle carrier.
+        let session = MuxCoolSession::start(conn, false);
+        let (tx, rx) = mpsc::channel(STREAM_QUEUE);
+        session.streams.lock().await.insert(0, tx);
+        let space = Arc::clone(&session.space);
+        let replies = futures::stream::unfold((rx, space), |(mut rx, space)| async move {
+            while let Some(event) = rx.recv().await {
+                space.notify_one();
+                match event {
+                    Event::Data {
+                        bytes,
+                        dest: Some((Dest::Ip(ip), port)),
+                    } => {
+                        return Some(((bytes, SocketAddr::new(ip, port)), (rx, space)));
+                    }
+                    Event::Data { .. } => continue,
+                    Event::Eof | Event::Error(_) => break,
+                }
+            }
+            None
+        });
+        Ok((
+            Self {
+                session,
+                first: Mutex::new(Some(id)),
+            },
+            replies,
+        ))
+    }
+
+    pub(crate) async fn send(&self, data: &[u8], addr: SocketAddr) -> Result<usize> {
+        if data.is_empty() || data.len() > MAX_UDP_PAYLOAD {
+            return Err(MeowError::Proxy("invalid XUDP payload length".into()));
+        }
+        let mut first = self.first.lock().await;
+        let frame = match *first {
+            Some(id) => encode_xudp_first_frame(addr, id, data)?,
+            None => encode_udp_data_frame(0, data, addr.ip(), addr.port()),
+        };
+        self.session.send_frame(frame).await?;
+        *first = None;
+        Ok(data.len())
+    }
+
+    pub(crate) fn closed(&self) -> bool {
+        self.session.aborted()
+    }
+
+    pub(crate) fn close_session(&self) {
+        self.session.close();
+    }
+}
+
+#[cfg(feature = "vless")]
+impl Drop for XudpCarrier {
+    fn drop(&mut self) {
+        self.session.close();
     }
 }
 

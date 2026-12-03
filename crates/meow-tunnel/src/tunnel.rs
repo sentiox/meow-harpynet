@@ -259,6 +259,7 @@ pub struct TunnelInner {
     /// [`Tunnel::close_all_udp_sessions`]; every listener-owned UDP flow
     /// holds a receiver ([`udp::UdpFlushWatch`]).
     udp_flush: tokio::sync::watch::Sender<u64>,
+    xudp_flush: tokio::sync::watch::Sender<u64>,
     /// Record per-connection notes — see [`Tunnel::set_connection_notes`].
     connection_notes: AtomicBool,
     /// mihomo listener `proxy:`: listener name → proxy or group that its
@@ -362,6 +363,10 @@ impl TunnelInner {
     /// [`udp::UdpFlushWatch`].
     pub fn udp_flush_watch(&self) -> udp::UdpFlushWatch {
         udp::UdpFlushWatch::new(self.udp_flush.subscribe())
+    }
+
+    pub fn xudp_flush_watch(&self) -> udp::UdpFlushWatch {
+        udp::UdpFlushWatch::new(self.xudp_flush.subscribe())
     }
 
     /// The whole-connection relay idle bound [`Tunnel::set_tcp_idle_timeout`]
@@ -1884,6 +1889,7 @@ impl Tunnel {
                 dns_outbound_cell: std::sync::OnceLock::new(),
                 selection_backing: std::sync::OnceLock::new(),
                 udp_flush: tokio::sync::watch::Sender::new(0),
+                xudp_flush: tokio::sync::watch::Sender::new(0),
                 connection_notes: AtomicBool::new(false),
                 tcp_idle_timeout: AtomicU32::new(0),
             }),
@@ -2267,6 +2273,7 @@ impl Tunnel {
             Some(&self.route_snapshot()),
         );
         drop(self.install_routing(Arc::new(route)));
+        self.invalidate_xudp();
         info!("Routing configuration updated");
     }
 
@@ -2277,7 +2284,7 @@ impl Tunnel {
     /// the old routing decision (including a decision delayed by DNS). New
     /// setup can capture the new generation only after publication completes.
     /// Returns closure requests for tracked TCP flows, not completed teardowns;
-    /// unregistered setups are rejected later and UDP sessions are unaffected.
+    /// unregistered setups are rejected later. TProxy XUDP carriers are reset.
     ///
     /// `dialer_registry` is the registry generation the build published
     /// `proxies` into; the new route table owns it so the map's `dialer-proxy`
@@ -2322,6 +2329,7 @@ impl Tunnel {
         if let Some(mode) = mode {
             self.set_mode(mode);
         }
+        self.invalidate_xudp();
         drop(generation);
         // Releasing a large old rule set must not hold up TCP admission.
         drop(old);
@@ -2345,7 +2353,15 @@ impl Tunnel {
         self.inner
             .udp_flush
             .send_modify(|generation| *generation = generation.wrapping_add(1));
+        self.invalidate_xudp();
         closed
+    }
+
+    /// Expire TProxy XUDP associations after a route or selector change.
+    pub fn invalidate_xudp(&self) {
+        self.inner
+            .xudp_flush
+            .send_modify(|generation| *generation = generation.wrapping_add(1));
     }
 
     /// Tear down every outbound session that may ride a socket created
