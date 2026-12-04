@@ -77,6 +77,7 @@ listener-anytls = [
 
 [dependencies]
 meow-common = { workspace = true }
+meow-proxy = { workspace = true }
 meow-trie = { workspace = true }
 meow-tunnel = { workspace = true }
 base64 = { workspace = true }

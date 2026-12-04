@@ -162,6 +162,7 @@ impl ReconnectableClient {
 
     pub async fn tcp_connect(&self, target: &str) -> Result<DuplexStream> {
         let handle = self.handle().await?;
+        meow_common::dial::set_dial_stage("Hysteria2 TCP stream setup");
         let first_frame = proto::encode_tcp_request(target, &[])?;
         let (reply_tx, reply_rx) = oneshot::channel();
         timeout(CONNECT_TIMEOUT, async {
@@ -184,6 +185,7 @@ impl ReconnectableClient {
 
     pub async fn udp(&self) -> Result<UdpSession> {
         let handle = self.handle().await?;
+        meow_common::dial::set_dial_stage("Hysteria2 UDP session registration");
         if !handle.udp_enabled {
             return Err(Error::protocol("UDP disabled by hysteria2 server"));
         }
@@ -226,6 +228,7 @@ impl ReconnectableClient {
     /// slot so its connect lock serializes only this slot's dial.
     async fn slot_handle(&self, idx: usize) -> Result<Arc<ConnHandle>> {
         for _ in 0..2 {
+            meow_common::dial::set_dial_stage("Hysteria2 connection pool");
             let generation;
             {
                 let mut guard = self.slots[idx].lock().await;
@@ -243,6 +246,7 @@ impl ReconnectableClient {
             // and the host resolver. Do not hold this slot's connect lock
             // until the outbound step has completed: a nested lookup needs
             // to reach the existing host-resolver reentry fence first.
+            meow_common::dial::set_dial_stage("Hysteria2 upstream address resolution");
             let prepared = self.prepare().await;
             let mut guard = self.slots[idx].lock().await;
             if self.generation() != generation {
@@ -633,6 +637,7 @@ async fn connect_quiche(
     )
     .map_err(|e| Error::Quic(format!("connect start: {e}")))?;
 
+    meow_common::dial::set_dial_stage("Hysteria2 QUIC handshake and authentication");
     driver::spawn(cfg, socket, local, server_addr, conn, coalesce).await
 }
 

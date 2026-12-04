@@ -942,7 +942,11 @@ async fn handle_tproxy_flow(
 
     _guard
         .run_until_closed(async {
-            let dial = with_dial_timeout(proxy.name(), proxy.dial_tcp(&metadata)).await;
+            let (dial, pick) = meow_proxy::group::watch_dial_pick(with_dial_timeout(
+                proxy.name(),
+                proxy.dial_tcp(&metadata),
+            ))
+            .await;
             drop(route.take());
             match dial {
                 Ok(mut remote) => {
@@ -974,7 +978,18 @@ async fn handle_tproxy_flow(
                         Err(e) => debug!("TProxy relay error: {e}"),
                     }
                 }
-                Err(e) => warn!("TProxy dial error: {e}"),
+                Err(e) => {
+                    let outbound: &dyn meow_common::ProxyAdapter = match pick.as_deref() {
+                        Some(node) => node,
+                        None => proxy.as_ref(),
+                    };
+                    warn!(
+                        route = proxy.name(),
+                        node = outbound.name(),
+                        protocol = ?outbound.adapter_type(),
+                        "TProxy dial error: {e}"
+                    );
+                }
             }
         })
         .await;
